@@ -21,15 +21,20 @@ Build mode takes RELEASED parts only and stops otherwise:
   * the app must match firmware/index.json (size + CRC) and be committed unchanged;
   * the bootloader parts come from the sibling clones (default ../module-I2C-bootloader
     and ../module-USB-bootloader, override with --bootloader-repo) and must be committed
-    unchanged there; I2C stage-1 must also match that repo's firmware/index.json.
+    unchanged there; stage-1 of the CH32V003 and CH32V203 must also match its index in that
+    repo (index.json / index_v203.json). A part's version comes from that index only, never
+    from source code: the source can be newer than the binary that is packed (DEV-380).
 Check mode needs nothing but this repo (CI runs it): it re-reads firmware/full.json and
 fails if the full image, its app bytes or its metadata no longer match index.json.
 
 Layouts (must match module-I2C-bootloader port_<chip>.h + mk_full.py, and
-module-USB-bootloader noknok_usb_bootloader.c):
+module-USB-bootloader tools/mk_full_v203.py):
   ch32v003  layout 2  16 KB  stage-0 @0x0000, stage-1 @0x0400, app @0x1400, meta @0x3FC0
   ch32x035  layout 3  62 KB  stage-0 @0x0000, stage-1 @0x0400, app @0x1400, meta @0xF500
-  ch32v203  (USB)     32 KB  USB bootloader @0x0000, app @0x2000, meta @0x7F00
+  ch32v203  layout 4  32 KB  stage-0 @0x0000, stage-1 @0x0400, app @0x2000,
+                             control block @0x7E00 (blank), meta @0x7F00
+index.json of a USB module has no layout field (its app runs on every USB bootloader);
+the layout of the full image is recorded in firmware/full.json.
 No dependencies beyond the Python 3 standard library.
 """
 import json
@@ -44,15 +49,16 @@ FULL_JSON = "firmware/full.json"
 
 CHIPS = {
     # chip: flash size, app base, app end (first byte the app may not use), meta offset, meta magic,
-    #       bootloader parts [(name, repo, file, offset, max size, version source)]
-    "ch32v003": dict(flash=0x4000, app=0x1400, app_end=0x3F80, meta=0x3FC0, magic=0xB007C0DE,
+    #       layout, bootloader parts [(name, repo, file, offset, max size, index file or None)]
+    "ch32v003": dict(flash=0x4000, app=0x1400, app_end=0x3F80, meta=0x3FC0, magic=0xB007C0DE, layout=2,
                      parts=[("stage0", "module-I2C-bootloader", "firmware/bin/noknok_stage0.bin", 0x0000, 0x0400, None),
-                            ("stage1", "module-I2C-bootloader", "firmware/bin/noknok_stage1.bin", 0x0400, 0x1000, "index")]),
-    "ch32x035": dict(flash=0xF800, app=0x1400, app_end=0xF400, meta=0xF500, magic=0xB007C0DE,
+                            ("stage1", "module-I2C-bootloader", "firmware/bin/noknok_stage1.bin", 0x0400, 0x1000, "firmware/index.json")]),
+    "ch32x035": dict(flash=0xF800, app=0x1400, app_end=0xF400, meta=0xF500, magic=0xB007C0DE, layout=3,
                      parts=[("stage0", "module-I2C-bootloader", "firmware/bin/noknok_stage0_x035.bin", 0x0000, 0x0400, None),
                             ("stage1", "module-I2C-bootloader", "firmware/bin/noknok_stage1_x035.bin", 0x0400, 0x1000, None)]),
-    "ch32v203": dict(flash=0x8000, app=0x2000, app_end=0x7F00, meta=0x7F00, magic=0x6E6B5542,
-                     parts=[("usb_bootloader", "module-USB-bootloader", "firmware/bin/noknok_usb_bootloader.bin", 0x0000, 0x2000, "bl_source")]),
+    "ch32v203": dict(flash=0x8000, app=0x2000, app_end=0x7E00, meta=0x7F00, magic=0x6E6B5542, layout=4,
+                     parts=[("stage0", "module-USB-bootloader", "firmware/bin/noknok_usb_stage0.bin", 0x0000, 0x0400, None),
+                            ("stage1", "module-USB-bootloader", "firmware/bin/noknok_usb_stage1.bin", 0x0400, 0x1C00, "firmware/index_v203.json")]),
 }
 
 
@@ -102,16 +108,6 @@ def git_clean_sha(repo_dir, rel):
     return sha
 
 
-def usb_bl_version(repo_dir):
-    import re
-    src = os.path.join(repo_dir, "firmware/src/noknok_usb_bootloader.c")
-    text = open(src, "r", encoding="utf-8", errors="replace").read()
-    v = [re.search(r"#define\s+BL_VERSION_%s\s+(\d+)" % p, text) for p in ("MAJOR", "MINOR", "PATCH")]
-    if not all(v):
-        fail("BL_VERSION_* not found in %s" % src)
-    return ".".join(m.group(1) for m in v)
-
-
 def build(args):
     idx = load_json(INDEX)
     chip = chip_for(idx)
@@ -149,13 +145,12 @@ def build(args):
         sha = git_clean_sha(rdir, rel)
         rec = {"part": name, "source": "%s/%s" % (repo, rel), "commit": sha,
                "offset": "0x%04X" % off, "size": len(data), "crc32": crc(data)}
-        if vsrc == "index":
-            bidx = load_json(os.path.join(rdir, "firmware/index.json"))
-            if bidx.get("size") != len(data) or bidx.get("crc32") != crc(data):
-                fail("%s does not match %s/firmware/index.json - not the released stage-1" % (path, repo))
+        if vsrc:
+            git_clean_sha(rdir, vsrc)
+            bidx = load_json(os.path.join(rdir, vsrc))
+            if bidx.get("size") != len(data) or bidx.get("crc32") != crc(data) or bidx.get("layout") != L["layout"]:
+                fail("%s does not match %s/%s - not the released stage-1 of layout %d" % (path, repo, vsrc, L["layout"]))
             rec["version"] = bidx["version"]
-        elif vsrc == "bl_source":
-            rec["version"] = usb_bl_version(rdir)
         img[off:off + len(data)] = data
         parts.append(rec)
 
@@ -180,9 +175,8 @@ def build(args):
                 "size": len(app), "crc32": idx["crc32"]},
         "bootloader": parts,
         "metadata_offset": "0x%04X" % L["meta"],
+        "layout": L["layout"],
     }
-    if "layout" in idx:
-        rec["layout"] = idx["layout"]
     with open(FULL_JSON, "w", encoding="utf-8", newline="\n") as f:
         json.dump(rec, f, indent=2)
         f.write("\n")
@@ -222,8 +216,16 @@ def check():
     if meta != (L["magic"], len(app), zlib.crc32(app) & 0xFFFFFFFF):
         fail("metadata at 0x%04X is %s, expected magic 0x%08X len %d crc 0x%s"
              % (L["meta"], ["0x%08X" % m for m in meta], L["magic"], len(app), idx["crc32"]))
-    for p in full["bootloader"]:
+    want = [(name, "0x%04X" % off) for name, _repo, _rel, off, _max, _v in L["parts"]]
+    have = [(p["part"], p["offset"]) for p in full["bootloader"]]
+    if have != want or full.get("layout") != L["layout"]:
+        fail("%s holds %s (layout %s), a %s full image is %s (layout %d) - rebuild it"
+             % (FULL_JSON, have, full.get("layout"), chip, want, L["layout"]))
+    ends = [int(o, 16) for _n, o in want][1:] + [L["app"]]
+    for p, end in zip(full["bootloader"], ends):
         off = int(p["offset"], 16)
+        if any(b != 0xFF for b in img[off + p["size"]:end]):
+            fail("%s has stray bytes after bootloader part %s" % (full["file"], p["part"]))
         if crc(img[off:off + p["size"]]) != p["crc32"]:
             fail("bootloader part %s at %s does not match its recorded crc32" % (p["part"], p["offset"]))
     print("OK: %s full image %s  %d B crc32 %s  app v%s  %s"
