@@ -41,6 +41,8 @@
  *     [0xB0]                     ENTER BOOTLOADER (I2C OTA update)
  *     [0xB1]                     GET VERSION — next read returns 4 version bytes
  *     [0xB4]                     GET ID — next read returns the 10-byte identity [UID x8][TYPE][CRC8] (same as at 0x7F)
+ *     [0xB5]                     GET PROTECTION - next read returns [0xB5, state, state ^ 0xFF],
+ *                                state 0x01 = flash not read-protected, 0x02 = read-protected
  *
  *   Pico READS:
  *     1 byte: 0x01=playing, 0x00=idle          (default)
@@ -67,6 +69,7 @@
 #define CMD_ENTER_BOOTLOADER 0xB0   /* reset into the I2C bootloader for OTA update */
 #define CMD_GET_VERSION 0xB1        /* report [PROTOCOL_VERSION, FW_MAJOR, FW_MINOR, FW_PATCH] */
 #define CMD_GET_ID      0xB4        /* report the 10-byte enumeration reply [UID x8][TYPE][CRC8] (ADR-005) */
+#define CMD_GET_PROTECTION 0xB5     /* report the flash read protection: [0xB5, state, ~state] (DEV-359) */
 #define REG_ASSIGN_ADDR 0x1D
 
 /* ── Version reporting (noknok standard command, DEV-1) ──────────────────────
@@ -80,7 +83,7 @@
  *   can be rehearsed end-to-end (3.3.0 buzzers see "update available" → flash). */
 #define PROTOCOL_VERSION 0x01
 #define FW_VERSION_MAJOR 3
-#define FW_VERSION_MINOR 6
+#define FW_VERSION_MINOR 7
 #define FW_VERSION_PATCH 0
 
 /* noknok bootloader application header (DEV-21 / ADR-005): 20 bytes at app base + 0x100
@@ -200,6 +203,7 @@ static volatile uint32_t    ms_tick    = 0;
 static volatile uint8_t     new_addr   = 0;  /* set in ISR, used in main loop */
 static volatile uint8_t     version_pending = 0; /* set in ISR on 0xB1; next read returns version */
 static volatile uint8_t     id_pending = 0;      /* set in ISR on 0xB4; next read returns the 10-byte identity */
+static volatile uint8_t     prot_pending = 0;    /* set in ISR on 0xB5; next read returns the read-protection state */
 
 /* Playback */
 static volatile uint32_t    note_start_ms = 0;
@@ -293,6 +297,20 @@ static void build_uid_response(void)
     tx_buf[8] = MODULE_TYPE;
     tx_buf[9] = crc8((const uint8_t*)tx_buf, 9);
     tx_len = 10;
+    tx_idx = 0;
+}
+
+/* 3-byte GET_PROTECTION response (DEV-359): [0xB5, state, state ^ 0xFF], state 0x01 = flash not
+ * read-protected, 0x02 = read-protected. The brain sends no bootloader update to a protected module:
+ * it would brick (DEV-351). FLASH->OBR is what this chip obeys now, OB->RDPR what it obeys after the
+ * next reset, and the way into the bootloader IS a reset. So both must say "off". */
+static void build_protection_response(void)
+{
+    uint8_t on = (FLASH->OBR & FLASH_OBR_RDPRT) || OB->RDPR != 0x5AA5;
+    tx_buf[0] = CMD_GET_PROTECTION;
+    tx_buf[1] = on ? 0x02 : 0x01;
+    tx_buf[2] = tx_buf[1] ^ 0xFF;
+    tx_len = 3;
     tx_idx = 0;
 }
 
@@ -431,6 +449,7 @@ void I2C1_EV_IRQHandler(void)
                 build_uid_response();
                 I2C1->DATAR = tx_buf[tx_idx++];
             }
+            else if (prot_pending) { prot_pending = 0; build_protection_response(); I2C1->DATAR = tx_buf[tx_idx++]; }
             else if (id_pending) { id_pending = 0; build_uid_response(); I2C1->DATAR = tx_buf[tx_idx++]; }
             else if (version_pending)
             {
@@ -483,7 +502,11 @@ void I2C1_EV_IRQHandler(void)
         {
             /* GET_VERSION is handled entirely in the ISR: latch it so the next
              * read returns the version bytes. Don't route it to the main loop. */
-            if (rx_len == 1 && rx_buf[0] == CMD_GET_VERSION)
+            /* GET_PROTECTION: latched here too. A later write drops an answer nobody fetched. */
+            if (rx_len > 0) prot_pending = 0;
+            if (rx_len == 1 && rx_buf[0] == CMD_GET_PROTECTION)
+                prot_pending = 1;
+            else if (rx_len == 1 && rx_buf[0] == CMD_GET_VERSION)
                 version_pending = 1;
             else if (rx_len == 1 && rx_buf[0] == CMD_GET_ID)
                 id_pending = 1;   /* GET_ID: latched in the ISR like 0xB1, never via the main loop */

@@ -4,6 +4,10 @@ Newest first. One entry per version bump, written in the same commit as the bump
 `## <version> - <date>` then `- DEV-xx - what changed and why. Breaking: yes/no.`
 Convention: Confluence "Development Conventions" (SD space, page 120160257).
 
+## 3.7.0 - 2026-12-30
+
+- DEV-359 - answers the new standard command `0xB5` GET_PROTECTION: write `[0xB5]`, the next read returns 3 bytes `[0xB5, state, state ^ 0xFF]`, state `0x01` = flash not read-protected, `0x02` = read-protected. The brain asks this before a bootloader update, because that update would brick a read-protected module (application updates are safe). Protection that is set but only starts at the next reset counts as protected, because the way into the bootloader is a reset. Latched in the I2C ISR at STOP like `0xB4`; `0xB1`, `0xB4` and `PROTOCOL_VERSION` (0x01) unchanged. Built with the release toolchain (gcc 14.2.0, binutils 2.41, ch32fun 95030fd; 3.6.0 rebuilds byte for byte there): app 3204 B, crc32 `d6ad853d`. New `tools/test_i2c_commands.py`: runs the real interrupt code on a PC against simulated registers (17 of 17 checks). Not tested on a module yet (T-MOD-026). Breaking: no.
+
 ## 3.6.0 - 2026-11-20
 
 - DEV-21 - answers the new standard command `0xB4` GET_ID (ADR-005): write `[0xB4]`, the next read returns the 10-byte identity `[UID x8][TYPE][CRC8]`, identical to the 0x7F enumeration reply; latched in the I2C ISR at STOP like `0xB1` (never via the main loop). `0xB1` and `PROTOCOL_VERSION` (0x01) unchanged. Adds the 20-byte application header `{"NKA1", "V003", layout 2, version, type 0x01}` at app base + 0x100 (app.ld places it; the build asserts size and position) that the DEV-22 stage-1 copies into the metadata page at VERIFY. Not tested on hardware yet (bench list in the DEV-21 comment). Breaking: no.
